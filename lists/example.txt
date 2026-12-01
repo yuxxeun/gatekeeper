@@ -1,0 +1,13 @@
+# Contoh daftar blokir untuk uji coba (campuran tiga format)
+
+# --- format hosts ---
+0.0.0.0 ads.example.com tracker.example.net
+127.0.0.1 localhost
+
+# --- format adblock ---
+||doubleclick.test^
+||analytics.test^$important
+@@||ok.analytics.test^
+
+# --- plain domain ---
+telemetry.example.org

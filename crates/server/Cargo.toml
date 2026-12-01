@@ -1,0 +1,13 @@
+[package]
+name = "sinkhole"
+description = "DNS sinkhole pemblokir iklan/pelacak, ditulis dengan Rust"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sinkhole-filter = { path = "../filter" }
+anyhow = "1"
+hickory-proto = "0.24"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
