@@ -6,6 +6,8 @@
 pub mod domain;
 pub mod matcher;
 pub mod parser;
+pub mod trie;
 
 pub use matcher::{DomainMatcher, HashSetMatcher, Verdict};
 pub use parser::{parse_list, Rule};
+pub use trie::TrieMatcher;

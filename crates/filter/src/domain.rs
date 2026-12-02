@@ -42,7 +42,10 @@ mod tests {
     #[test]
     fn normalizes() {
         assert_eq!(normalize("Example.COM."), Some("example.com".into()));
-        assert_eq!(normalize("  ads.example.com "), Some("ads.example.com".into()));
+        assert_eq!(
+            normalize("  ads.example.com "),
+            Some("ads.example.com".into())
+        );
     }
 
     #[test]
@@ -56,6 +59,9 @@ mod tests {
     #[test]
     fn suffix_iteration() {
         let v: Vec<_> = suffixes("a.b.example.com").collect();
-        assert_eq!(v, ["a.b.example.com", "b.example.com", "example.com", "com"]);
+        assert_eq!(
+            v,
+            ["a.b.example.com", "b.example.com", "example.com", "com"]
+        );
     }
 }

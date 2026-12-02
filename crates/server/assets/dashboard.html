@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gatekeeper — DNS Sinkhole</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #141a2e;
+    --panel2: #1a2138;
+    --text: #e8ecf8;
+    --muted: #8b95ad;
+    --accent: #5b8cff;
+    --green: #35d07f;
+    --red: #ff5d6c;
+    --yellow: #ffc857;
+    --border: #232c47;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(1200px 600px at 10% -10%, #17204a 0%, var(--bg) 55%);
+    color: var(--text);
+    font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    min-height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 22px 28px 8px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 38px; height: 38px; border-radius: 11px;
+    background: linear-gradient(135deg, var(--accent), #9b6bff);
+    display: grid; place-items: center; font-size: 20px;
+    box-shadow: 0 6px 24px #5b8cff40;
+  }
+  h1 { font-size: 19px; margin: 0; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .status { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
+  main { padding: 10px 28px 40px; max-width: 1240px; margin: 0 auto; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 18px 0; }
+  .card {
+    background: linear-gradient(180deg, var(--panel), var(--panel2));
+    border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px;
+  }
+  .card .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .8px; }
+  .card .value { font-size: 27px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .card .hint { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  .grid { display: grid; grid-template-columns: 1.1fr 1fr; gap: 14px; }
+  @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } header { padding: 18px; } main { padding: 6px 18px 30px; } }
+  .panel {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; overflow: hidden;
+  }
+  .panel h2 {
+    margin: 0; padding: 13px 16px; font-size: 13px; letter-spacing: .3px;
+    border-bottom: 1px solid var(--border); color: #c7d1ea; font-weight: 600;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .panel h2 span { color: var(--muted); font-weight: 400; font-size: 11px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 16px; font-size: 12.5px; }
+  th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: .6px; }
+  tbody tr { border-top: 1px solid #1c2540; }
+  tbody tr:hover { background: #182039; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  .domain { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bar { height: 5px; border-radius: 4px; background: #243055; overflow: hidden; margin-top: 4px; }
+  .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), #9b6bff); border-radius: 4px; }
+  .badge { font-size: 10.5px; padding: 2px 7px; border-radius: 999px; border: 1px solid; }
+  .badge.blocked { color: var(--red); border-color: #ff5d6c55; background: #ff5d6c14; }
+  .badge.allowed { color: var(--green); border-color: #35d07f55; background: #35d07f14; }
+  .badge.cached { color: var(--yellow); border-color: #ffc85755; background: #ffc85714; }
+  .badge.error { color: var(--muted); border-color: #8b95ad55; background: #8b95ad14; }
+  .empty { padding: 22px 16px; color: var(--muted); font-size: 12px; }
+  .err { margin: 10px 0; padding: 10px 14px; border-radius: 10px; background: #ff5d6c18; border: 1px solid #ff5d6c44; color: #ffb3ba; display: none; }
+  .foot { color: var(--muted); font-size: 11px; margin-top: 16px; text-align: center; }
+  .qtypes { display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 16px; }
+  .chip { background: #1d2744; border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; font-size: 11.5px; }
+  .chip b { color: var(--accent); margin-right: 5px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">🛡️</div>
+    <div>
+      <h1>Gatekeeper</h1>
+      <div class="sub">DNS sinkhole · dashboard statistik</div>
+    </div>
+  </div>
+  <div class="status"><span class="dot" id="dot"></span><span id="status">menghubungkan…</span></div>
+</header>
+
+<main>
+  <div class="err" id="err"></div>
+
+  <div class="cards">
+    <div class="card"><div class="label">Total query</div><div class="value" id="total">—</div><div class="hint" id="rate">—</div></div>
+    <div class="card"><div class="label">Diblokir</div><div class="value" id="blocked" style="color:var(--red)">—</div><div class="hint" id="blockedPct">—</div></div>
+    <div class="card"><div class="label">Diizinkan</div><div class="value" id="allowed" style="color:var(--green)">—</div><div class="hint">diteruskan ke upstream</div></div>
+    <div class="card"><div class="label">Cache hit</div><div class="value" id="cached" style="color:var(--yellow)">—</div><div class="hint" id="cachePct">—</div></div>
+    <div class="card"><div class="label">Aturan aktif</div><div class="value" id="rules">—</div><div class="hint">domain unik</div></div>
+    <div class="card"><div class="label">Uptime</div><div class="value" id="uptime">—</div><div class="hint" id="errors">—</div></div>
+  </div>
+
+  <div class="panel" style="margin-bottom:14px">
+    <h2>Tipe query <span>distribusi record</span></h2>
+    <div class="qtypes" id="qtypes"><span class="empty">belum ada data</span></div>
+  </div>
+
+  <div class="grid">
+    <div class="panel">
+      <h2>Domain paling sering diblokir <span>top 10</span></h2>
+      <table>
+        <thead><tr><th>Domain</th><th class="num">Hit</th></tr></thead>
+        <tbody id="topBlocked"><tr><td colspan="2" class="empty">belum ada blokir</td></tr></tbody>
+      </table>
+    </div>
+    <div class="panel">
+      <h2>Klien teratas <span>berdasarkan IP</span></h2>
+      <table>
+        <thead><tr><th>Klien</th><th class="num">Query</th></tr></thead>
+        <tbody id="topClients"><tr><td colspan="2" class="empty">belum ada data</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel" style="margin-top:14px">
+    <h2>Query terbaru <span>100 terakhir</span></h2>
+    <table>
+      <thead><tr><th>Waktu</th><th>Domain</th><th>Tipe</th><th>Klien</th><th>Status</th></tr></thead>
+      <tbody id="recent"><tr><td colspan="5" class="empty">menunggu query…</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="foot">Data diperbarui otomatis setiap 2 detik · API: <span class="mono">/api/stats</span> · DoH: <span class="mono">/dns-query</span></div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => Number(n || 0).toLocaleString('id-ID');
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function duration(sec) {
+  sec = Math.max(0, Number(sec) || 0);
+  const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600),
+        m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  if (d) return `${d}h ${h}j`;
+  if (h) return `${h}j ${m}m`;
+  if (m) return `${m}m ${s}d`;
+  return `${s}d`;
+}
+
+function pct(a, b) { return b ? ((a * 100 / b).toFixed(1) + '%') : '0%'; }
+
+let last = { total: 0, t: Date.now() };
+
+function rows(items, kind) {
+  if (!items || !items.length) return '';
+  if (kind === 'blocked') {
+    const max = Math.max(...items.map(x => x.count)) || 1;
+    return items.map(x => `<tr>
+      <td class="domain mono" title="${esc(x.name)}">${esc(x.name)}
+        <div class="bar"><i style="width:${Math.max(4, x.count * 100 / max)}%"></i></div>
+      </td>
+      <td class="num">${fmt(x.count)}</td></tr>`).join('');
+  }
+  return items.map(x => `<tr><td class="mono">${esc(x.name)}</td><td class="num">${fmt(x.count)}</td></tr>`).join('');
+}
+
+function recentRows(items) {
+  if (!items || !items.length) return '';
+  return items.map(q => {
+    const t = new Date(q.ts_ms).toLocaleTimeString('id-ID');
+    const cls = ['blocked','allowed','cached','error'].includes(q.action) ? q.action : 'error';
+    return `<tr><td class="mono" style="color:var(--muted)">${t}</td>
+      <td class="domain mono" title="${esc(q.name)}">${esc(q.name)}</td>
+      <td class="mono">${esc(q.qtype)}</td>
+      <td class="mono" style="color:var(--muted)">${esc(q.client)}</td>
+      <td><span class="badge ${cls}">${esc(q.action)}</span></td></tr>`;
+  }).join('');
+}
+
+async function tick() {
+  try {
+    const res = await fetch('/api/stats', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const d = await res.json();
+    const now = Date.now();
+    const elapsed = Math.max(0.5, (now - last.t) / 1000);
+    const rate = Math.max(0, (d.total - last.total) / elapsed);
+    last = { total: d.total, t: now };
+
+    $('total').textContent = fmt(d.total);
+    $('rate').textContent = `${rate.toFixed(rate < 10 ? 1 : 0)} query/detik`;
+    $('blocked').textContent = fmt(d.blocked);
+    $('blockedPct').textContent = `${d.blocked_pct}% dari total`;
+    $('allowed').textContent = fmt(d.allowed);
+    $('cached').textContent = fmt(d.cached);
+    $('cachePct').textContent = pct(d.cached, d.total) + ' dari total';
+    $('rules').textContent = fmt(d.rules);
+    $('uptime').textContent = duration(d.uptime_secs);
+    $('errors').textContent = `${fmt(d.errors)} error upstream`;
+
+    $('qtypes').innerHTML = (d.qtypes || []).length
+      ? d.qtypes.map(q => `<span class="chip"><b>${esc(q.name)}</b>${fmt(q.count)}</span>`).join('')
+      : '<span class="empty">belum ada data</span>';
+
+    $('topBlocked').innerHTML = rows(d.top_blocked, 'blocked') ||
+      '<tr><td colspan="2" class="empty">belum ada blokir</td></tr>';
+    $('topClients').innerHTML = rows(d.top_clients) ||
+      '<tr><td colspan="2" class="empty">belum ada data</td></tr>';
+    $('recent').innerHTML = recentRows(d.recent) ||
+      '<tr><td colspan="5" class="empty">menunggu query…</td></tr>';
+
+    $('status').textContent = 'online · ' + duration(d.uptime_secs);
+    $('dot').style.background = 'var(--green)';
+    $('err').style.display = 'none';
+  } catch (e) {
+    $('status').textContent = 'terputus';
+    $('dot').style.background = 'var(--red)';
+    $('err').textContent = 'Gagal mengambil statistik: ' + e.message;
+    $('err').style.display = 'block';
+  }
+}
+
+tick();
+setInterval(tick, 2000);
+</script>
+</body>
+</html>
