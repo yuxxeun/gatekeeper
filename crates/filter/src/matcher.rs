@@ -18,12 +18,26 @@ impl Verdict {
     pub fn is_blocked(self) -> bool {
         self == Verdict::Blocked
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Allowed => "allowed",
+            Verdict::Blocked => "blocked",
+            Verdict::Exception => "exception",
+        }
+    }
 }
 
 /// Abstraksi supaya implementasi (HashSet, trie, FST) bisa ditukar
 /// dan dibenchmark berdampingan.
 pub trait DomainMatcher: Send + Sync {
-    fn check(&self, domain: &str) -> Verdict;
+    /// Putusan beserta aturan (suffix domain) yang membuatnya cocok.
+    fn explain(&self, domain: &str) -> (Verdict, Option<String>);
+
+    fn check(&self, domain: &str) -> Verdict {
+        self.explain(domain).0
+    }
+
     fn rule_count(&self) -> usize;
 }
 
@@ -54,17 +68,17 @@ impl HashSetMatcher {
 }
 
 impl DomainMatcher for HashSetMatcher {
-    fn check(&self, domain: &str) -> Verdict {
+    fn explain(&self, domain: &str) -> (Verdict, Option<String>) {
         let Some(d) = normalize(domain) else {
-            return Verdict::Allowed;
+            return (Verdict::Allowed, None);
         };
-        if suffixes(&d).any(|s| self.allow.contains(s)) {
-            return Verdict::Exception;
+        if let Some(s) = suffixes(&d).find(|s| self.allow.contains(*s)) {
+            return (Verdict::Exception, Some(s.to_owned()));
         }
-        if suffixes(&d).any(|s| self.block.contains(s)) {
-            return Verdict::Blocked;
+        if let Some(s) = suffixes(&d).find(|s| self.block.contains(*s)) {
+            return (Verdict::Blocked, Some(s.to_owned()));
         }
-        Verdict::Allowed
+        (Verdict::Allowed, None)
     }
 
     fn rule_count(&self) -> usize {
@@ -103,6 +117,20 @@ mod tests {
         assert_eq!(m.check("tracker.net"), Verdict::Blocked);
         assert_eq!(m.check("ok.tracker.net"), Verdict::Exception);
         assert_eq!(m.check("a.ok.tracker.net"), Verdict::Exception);
+    }
+
+    #[test]
+    fn explain_names_the_rule() {
+        let m = matcher();
+        assert_eq!(
+            m.explain("x.ads.example.com"),
+            (Verdict::Blocked, Some("ads.example.com".into()))
+        );
+        assert_eq!(
+            m.explain("a.ok.tracker.net"),
+            (Verdict::Exception, Some("ok.tracker.net".into()))
+        );
+        assert_eq!(m.explain("example.org"), (Verdict::Allowed, None));
     }
 
     #[test]

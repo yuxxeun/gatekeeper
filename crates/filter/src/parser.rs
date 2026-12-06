@@ -82,7 +82,11 @@ fn parse_adblock(line: &str, out: &mut Vec<Rule>) -> bool {
     let candidate = &rest[..end];
     // Hanya terima domain murni; wildcard, path, dan regex dilewati.
     if let Some(d) = normalize(candidate) {
-        out.push(if allow { Rule::Allow(d) } else { Rule::Block(d) });
+        out.push(if allow {
+            Rule::Allow(d)
+        } else {
+            Rule::Block(d)
+        });
     }
     true
 }
@@ -125,13 +129,27 @@ mod tests {
         let r = parse_list(
             "# komentar\n127.0.0.1 localhost\n0.0.0.0 ads.example.com tracker.example.net # inline\n:: ipv6.example.org\n",
         );
-        assert_eq!(r, [b("ads.example.com"), b("tracker.example.net"), b("ipv6.example.org")]);
+        assert_eq!(
+            r,
+            [
+                b("ads.example.com"),
+                b("tracker.example.net"),
+                b("ipv6.example.org")
+            ]
+        );
     }
 
     #[test]
     fn adblock_format() {
         let r = parse_list("! komentar\n[Adblock Plus 2.0]\n||ads.example.com^\n||t.example.net^$important\n@@||ok.example.com^\n");
-        assert_eq!(r, [b("ads.example.com"), b("t.example.net"), a("ok.example.com")]);
+        assert_eq!(
+            r,
+            [
+                b("ads.example.com"),
+                b("t.example.net"),
+                a("ok.example.com")
+            ]
+        );
     }
 
     #[test]
@@ -141,7 +159,9 @@ mod tests {
 
     #[test]
     fn unsupported_rules_are_skipped() {
-        let r = parse_list("example.com##.banner\n||ex*mple.com^\n||example.com/path^\n/regex/\n*.foo.com\n");
+        let r = parse_list(
+            "example.com##.banner\n||ex*mple.com^\n||example.com/path^\n/regex/\n*.foo.com\n",
+        );
         assert!(r.is_empty(), "{r:?}");
     }
 

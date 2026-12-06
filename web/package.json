@@ -1,0 +1,24 @@
+{
+  "name": "gatekeeper-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "res:dev": "rescript watch",
+    "dev": "vite",
+    "build": "rescript && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@rescript/react": "^0.15.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "rescript": "^12.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@vitejs/plugin-react": "^6.3.1",
+    "tailwindcss": "^4.3.5",
+    "vite": "^8.4.1"
+  }
+}

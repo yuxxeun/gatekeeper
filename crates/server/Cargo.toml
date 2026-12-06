@@ -7,7 +7,10 @@ edition.workspace = true
 [dependencies]
 sinkhole-filter = { path = "../filter" }
 anyhow = "1"
+axum = "0.8"
 hickory-proto = "0.24"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+serde = { version = "1", features = ["derive"] }
+tower-http = { version = "0.6", features = ["fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
