@@ -1,20 +1,24 @@
+mod api;
+mod cache;
 mod config;
 mod dns;
 mod doq;
 mod framed;
 mod http;
+mod lists;
 mod stats;
 mod stream;
 mod tls;
 mod udp;
 
 use anyhow::{Context, Result};
+use api::App;
+use cache::Cache;
 use config::{Config, USAGE};
 use dns::Resolver;
-use sinkhole_filter::{parse_list, DomainMatcher, TrieMatcher};
+use lists::Custom;
 use stats::Stats;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
@@ -32,31 +36,37 @@ async fn main() -> Result<()> {
         return Ok(());
     };
 
-    // Muat semua daftar blokir.
-    let started = Instant::now();
-    let mut rules = Vec::new();
-    for path in &cfg.lists {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("gagal membaca {}", path.display()))?;
-        let parsed = parse_list(&text);
-        info!(file = %path.display(), rules = parsed.len(), "daftar dimuat");
-        rules.extend(parsed);
-    }
-    let matcher = TrieMatcher::from_rules(rules);
-    let rule_count = matcher.rule_count();
-    info!(
-        unique_rules = rule_count,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "filter siap"
-    );
-
-    let stats = Arc::new(Stats::new(rule_count));
+    // Muat semua daftar blokir plus aturan kustom.
+    let custom = Custom::open(cfg.custom.clone())?;
+    let filter = lists::load(&cfg.lists, &custom)?;
     let resolver = Arc::new(Resolver::new(
-        Arc::new(matcher),
+        filter,
+        cfg.lists.clone(),
+        custom,
         cfg.upstream,
         cfg.block_mode,
-        stats.clone(),
+        Arc::new(Stats::default()),
+        Cache::new(cfg.cache_size),
     ));
+
+    // Dashboard ReScript kalau sudah di-build, selain itu HTML bawaan.
+    let web = cfg
+        .web
+        .join("index.html")
+        .is_file()
+        .then(|| cfg.web.clone());
+    match &web {
+        Some(dir) => info!(web = %dir.display(), "dashboard ReScript"),
+        None => info!(
+            web = %cfg.web.display(),
+            "build dashboard tidak ditemukan; memakai dashboard bawaan"
+        ),
+    }
+    let app = Arc::new(App {
+        resolver: resolver.clone(),
+        listen: cfg.listen,
+        web,
+    });
 
     // Siapkan TLS sekali, dipakai bersama oleh DoH, DoT, dan DoQ.
     let tls = if cfg.needs_tls() {
@@ -105,9 +115,7 @@ async fn main() -> Result<()> {
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("gagal bind dashboard {addr}"))?;
-        let resolver = resolver.clone();
-        let stats = stats.clone();
-        tasks.spawn(http::serve(listener, None, resolver, stats));
+        tasks.spawn(http::serve(listener, None, app.clone()));
         info!(url = %format!("http://{addr}/"), "dashboard");
     }
 
@@ -118,9 +126,7 @@ async fn main() -> Result<()> {
             .await
             .with_context(|| format!("gagal bind DoH {addr}"))?;
         let acceptor = tokio_rustls::TlsAcceptor::from(material.server_config(&[b"http/1.1"])?);
-        let resolver = resolver.clone();
-        let stats = stats.clone();
-        tasks.spawn(http::serve(listener, Some(acceptor), resolver, stats));
+        tasks.spawn(http::serve(listener, Some(acceptor), app.clone()));
         info!(url = %format!("https://{addr}/dns-query"), "DoH");
     }
 

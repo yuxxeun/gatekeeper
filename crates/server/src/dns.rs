@@ -1,15 +1,21 @@
 //! Logika inti: parse query, cek filter, cache, blokir, atau teruskan upstream.
+//!
+//! Semua transport (UDP, TCP, DoH, DoT, DoQ) memanggil [`Resolver::resolve`].
+//! Filter bisa diganti saat berjalan (muat ulang daftar, aturan kustom)
+//! tanpa menghentikan query yang sedang diproses.
 
+use crate::cache::{Cache, Key};
 use crate::config::BlockMode;
-use crate::stats::{Action, Stats};
+use crate::lists::{self, Action, Custom, Filter};
+use crate::stats::{now_ms, Entry, Outcome, Stats};
 use anyhow::{Context, Result};
 use hickory_proto::op::{Message, MessageType, ResponseCode};
-use hickory_proto::rr::{DNSClass, RData, Record, RecordType};
+use hickory_proto::rr::{RData, Record, RecordType};
 use hickory_proto::serialize::binary::BinDecodable;
 use sinkhole_filter::{DomainMatcher, Verdict};
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -18,121 +24,125 @@ use tracing::{debug, warn};
 
 const BLOCKED_TTL: u32 = 60;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
-const CACHE_MAX_ENTRIES: usize = 20_000;
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
-    name: String,
-    qtype: RecordType,
-    qclass: DNSClass,
-}
-
-struct CacheEntry {
-    packet: Vec<u8>,
-    expires: Instant,
-}
-
-#[derive(Default)]
-struct Cache {
-    entries: HashMap<CacheKey, CacheEntry>,
-}
-
-impl Cache {
-    fn get(&mut self, key: &CacheKey) -> Option<Vec<u8>> {
-        let entry = self.entries.get(key)?;
-        if entry.expires <= Instant::now() {
-            self.entries.remove(key);
-            return None;
-        }
-        Some(entry.packet.clone())
-    }
-
-    fn put(&mut self, key: CacheKey, packet: Vec<u8>, ttl: u32) {
-        if self.entries.len() >= CACHE_MAX_ENTRIES {
-            let now = Instant::now();
-            self.entries.retain(|_, e| e.expires > now);
-            if self.entries.len() >= CACHE_MAX_ENTRIES {
-                self.entries.clear();
-            }
-        }
-        let ttl = ttl.clamp(5, 86_400);
-        self.entries.insert(
-            key,
-            CacheEntry {
-                packet,
-                expires: Instant::now() + Duration::from_secs(ttl as u64),
-            },
-        );
-    }
-}
 
 pub struct Resolver {
-    pub matcher: Arc<dyn DomainMatcher>,
+    filter: RwLock<Filter>,
+    lists: Vec<PathBuf>,
+    custom: Mutex<Custom>,
     pub upstream: SocketAddr,
     pub block_mode: BlockMode,
     pub stats: Arc<Stats>,
-    cache: Mutex<Cache>,
+    pub cache: Cache,
 }
 
 impl Resolver {
     pub fn new(
-        matcher: Arc<dyn DomainMatcher>,
+        filter: Filter,
+        lists: Vec<PathBuf>,
+        custom: Custom,
         upstream: SocketAddr,
         block_mode: BlockMode,
         stats: Arc<Stats>,
+        cache: Cache,
     ) -> Self {
         Self {
-            matcher,
+            filter: RwLock::new(filter),
+            lists,
+            custom: Mutex::new(custom),
             upstream,
             block_mode,
             stats,
-            cache: Mutex::new(Cache::default()),
+            cache,
         }
+    }
+
+    pub fn matcher(&self) -> Arc<dyn DomainMatcher> {
+        self.filter
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .matcher
+            .clone()
+    }
+
+    /// Jalankan `f` dengan filter aktif (daftar, waktu muat, dsb.).
+    pub fn with_filter<T>(&self, f: impl FnOnce(&Filter) -> T) -> T {
+        f(&self.filter.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Jalankan `f` dengan aturan kustom.
+    pub fn with_custom<T>(&self, f: impl FnOnce(&Custom) -> T) -> T {
+        f(&self.custom.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Baca ulang semua daftar dari disk. Filter lama tetap dipakai kalau gagal.
+    pub fn reload(&self) -> Result<()> {
+        let fresh = self.with_custom(|custom| lists::load(&self.lists, custom))?;
+        *self.filter.write().unwrap_or_else(PoisonError::into_inner) = fresh;
+        Ok(())
+    }
+
+    /// Pasang atau hapus aturan kustom, lalu bangun ulang filter.
+    pub fn set_custom(&self, domain: &str, action: Option<Action>) -> Result<String> {
+        let domain = self
+            .custom
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set(domain, action)?;
+        self.reload()?;
+        Ok(domain)
     }
 
     /// Proses satu paket DNS mentah; `None` berarti tidak ada jawaban.
     pub async fn resolve(&self, packet: &[u8], client: IpAddr) -> Option<Vec<u8>> {
+        let started = Instant::now();
+        let record = |name: &str, qtype: String, outcome, cached| {
+            self.stats.record(Entry {
+                ts: now_ms(),
+                domain: name.trim_end_matches('.').to_ascii_lowercase(),
+                qtype,
+                client,
+                outcome,
+                micros: started.elapsed().as_micros() as u64,
+                cached,
+            })
+        };
+
         let request = match Message::from_bytes(packet) {
             Ok(m) => m,
             Err(e) => {
                 debug!("paket tidak valid: {e}");
-                self.stats.record("-", "-".into(), client, Action::Error);
+                record("-", "-".into(), Outcome::Failed, false);
                 return None;
             }
         };
 
+        // Bukan query standar dengan tepat satu pertanyaan: teruskan apa adanya.
         if request.message_type() != MessageType::Query || request.queries().len() != 1 {
-            let name = request
-                .queries()
-                .first()
+            let first = request.queries().first();
+            let name = first
                 .map(|q| q.name().to_ascii())
                 .unwrap_or_else(|| "-".into());
-            let qtype = request
-                .queries()
-                .first()
+            let qtype = first
                 .map(|q| q.query_type().to_string())
                 .unwrap_or_else(|| "-".into());
             let reply = self.forward(packet).await;
-            if reply.is_some() {
-                self.stats.record(&name, qtype, client, Action::Allowed);
-            }
+            let outcome = if reply.is_some() {
+                Outcome::Allowed
+            } else {
+                Outcome::Failed
+            };
+            record(&name, qtype, outcome, false);
             return reply;
         }
 
         let query = &request.queries()[0];
         let name = query.name().to_ascii();
         let qtype = query.query_type();
-        let key = CacheKey {
-            name: name.trim_end_matches('.').to_ascii_lowercase(),
-            qtype,
-            qclass: query.query_class(),
-        };
 
-        match self.matcher.check(&name) {
+        match self.matcher().check(&name) {
             Verdict::Blocked => {
                 debug!(%name, %qtype, %client, "BLOCKED");
-                self.stats
-                    .record(&key.name, qtype.to_string(), client, Action::Blocked);
+                record(&name, qtype.to_string(), Outcome::Blocked, false);
                 match self.blocked_response(&request) {
                     Ok(bytes) => Some(bytes),
                     Err(e) => {
@@ -141,54 +151,29 @@ impl Resolver {
                     }
                 }
             }
-            Verdict::Allowed | Verdict::Exception => {
-                let cached = self.cache.lock().ok().and_then(|mut cache| cache.get(&key));
-                if let Some(mut bytes) = cached {
+            verdict => {
+                let passed = if verdict == Verdict::Exception {
+                    Outcome::Exception
+                } else {
+                    Outcome::Allowed
+                };
+                let key = Key::of(query);
+                if let Some(bytes) = self.cache.get(&key, request.id()) {
                     debug!(%name, %qtype, %client, "CACHED");
-                    patch_id(&mut bytes, request.id());
-                    self.stats
-                        .record(&key.name, qtype.to_string(), client, Action::Cached);
+                    record(&name, qtype.to_string(), passed, true);
                     return Some(bytes);
                 }
-
-                match self.forward(packet).await {
+                let reply = self.forward(packet).await;
+                match &reply {
                     Some(bytes) => {
-                        self.store_cache(&key, &bytes);
-                        self.stats
-                            .record(&key.name, qtype.to_string(), client, Action::Allowed);
-                        Some(bytes)
+                        debug!(%name, %qtype, %client, "FORWARD");
+                        self.cache.put(key, bytes);
+                        record(&name, qtype.to_string(), passed, false);
                     }
-                    None => {
-                        self.stats
-                            .record(&key.name, qtype.to_string(), client, Action::Error);
-                        None
-                    }
+                    None => record(&name, qtype.to_string(), Outcome::Failed, false),
                 }
+                reply
             }
-        }
-    }
-
-    fn store_cache(&self, key: &CacheKey, packet: &[u8]) {
-        let Ok(msg) = Message::from_bytes(packet) else {
-            return;
-        };
-        if msg.response_code() != ResponseCode::NoError {
-            return;
-        }
-        let ttl = msg.answers().iter().map(|r| r.ttl()).min().unwrap_or(0);
-        if ttl == 0 {
-            return;
-        }
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.put(
-                CacheKey {
-                    name: key.name.clone(),
-                    qtype: key.qtype,
-                    qclass: key.qclass,
-                },
-                packet.to_vec(),
-                ttl,
-            );
         }
     }
 
@@ -252,12 +237,6 @@ impl Resolver {
     }
 }
 
-fn patch_id(packet: &mut [u8], id: u16) {
-    if packet.len() >= 2 {
-        packet[..2].copy_from_slice(&id.to_be_bytes());
-    }
-}
-
 fn is_truncated(packet: &[u8]) -> bool {
     packet.len() >= 3 && packet[2] & 0x02 != 0
 }
@@ -299,9 +278,88 @@ async fn tcp_query(upstream: SocketAddr, packet: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
-    use sinkhole_filter::parse_list;
+    use hickory_proto::op::Query;
+    use hickory_proto::rr::Name;
+    use sinkhole_filter::{parse_list, TrieMatcher};
+    use std::str::FromStr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    const LIST: &str = "||ads.test^\n||tracker.test^\n@@||ok.tracker.test^\n";
+    const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    /// Upstream palsu: menjawab setiap query dengan A 10.0.0.1, TTL 300,
+    /// dan menghitung berapa kali ia dihubungi.
+    pub async fn fake_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let req = Message::from_bytes(&buf[..n]).unwrap();
+                let q = req.queries()[0].clone();
+                let mut resp = Message::new();
+                resp.set_id(req.id())
+                    .set_message_type(MessageType::Response)
+                    .set_recursion_available(true);
+                resp.add_answer(Record::from_rdata(
+                    q.name().clone(),
+                    300,
+                    RData::A(Ipv4Addr::new(10, 0, 0, 1).into()),
+                ));
+                resp.add_query(q);
+                let _ = sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+        (addr, hits)
+    }
+
+    pub fn resolver(upstream: SocketAddr, mode: BlockMode) -> Arc<Resolver> {
+        let matcher = TrieMatcher::from_rules(parse_list(LIST));
+        let filter = Filter {
+            matcher: Arc::new(matcher),
+            lists: vec![],
+            loaded_at: 0,
+            load_ms: 0,
+        };
+        Arc::new(Resolver::new(
+            filter,
+            vec![],
+            Custom::default(),
+            upstream,
+            mode,
+            Arc::new(Stats::default()),
+            Cache::new(100),
+        ))
+    }
+
+    pub fn query(name: &str, qtype: RecordType) -> Vec<u8> {
+        let mut m = Message::new();
+        m.set_id(7)
+            .set_recursion_desired(true)
+            .add_query(Query::query(Name::from_str(name).unwrap(), qtype));
+        m.to_vec().unwrap()
+    }
+
+    async fn ask(r: &Resolver, name: &str, qtype: RecordType) -> Message {
+        let reply = r
+            .resolve(&query(name, qtype), LOCAL)
+            .await
+            .expect("ada jawaban");
+        Message::from_bytes(&reply).unwrap()
+    }
+
+    fn first_a(m: &Message) -> Option<Ipv4Addr> {
+        m.answers().iter().find_map(|r| match r.data() {
+            Some(RData::A(a)) => Some(a.0),
+            _ => None,
+        })
+    }
 
     #[test]
     fn truncated_flag() {
@@ -310,36 +368,162 @@ mod tests {
         assert!(!is_truncated(&[0]));
     }
 
-    #[test]
-    fn patches_id() {
-        let mut p = vec![0x12, 0x34, 0];
-        patch_id(&mut p, 0xabcd);
-        assert_eq!(&p[..2], &[0xab, 0xcd]);
+    #[tokio::test]
+    async fn blocked_names_get_nxdomain_without_upstream() {
+        let (up, hits) = fake_upstream().await;
+        let r = resolver(up, BlockMode::NxDomain);
+
+        let m = ask(&r, "cdn.ads.test.", RecordType::A).await;
+        assert_eq!(m.id(), 7);
+        assert_eq!(m.response_code(), ResponseCode::NXDomain);
+        assert!(m.answers().is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let c = r.stats.counters();
+        assert_eq!((c.total, c.blocked), (1, 1));
+        assert_eq!(r.stats.recent(1, None, None)[0].domain, "cdn.ads.test");
     }
 
     #[tokio::test]
-    async fn blocked_returns_nxdomain() {
-        let matcher = sinkhole_filter::TrieMatcher::from_rules(parse_list("||ads.example^\n"));
-        let stats = Arc::new(Stats::new(1));
-        let resolver = Resolver::new(
-            Arc::new(matcher),
-            "127.0.0.1:9".parse().unwrap(),
-            BlockMode::NxDomain,
-            stats,
+    async fn null_mode_answers_unspecified_addresses() {
+        let (up, _) = fake_upstream().await;
+        let r = resolver(up, BlockMode::Null);
+
+        let a = ask(&r, "ads.test.", RecordType::A).await;
+        assert_eq!(a.response_code(), ResponseCode::NoError);
+        assert_eq!(first_a(&a), Some(Ipv4Addr::UNSPECIFIED));
+
+        let aaaa = ask(&r, "ads.test.", RecordType::AAAA).await;
+        assert!(
+            matches!(aaaa.answers()[0].data(), Some(RData::AAAA(x)) if x.0 == Ipv6Addr::UNSPECIFIED)
         );
-        let mut req = Message::new();
-        req.set_id(7)
-            .set_message_type(MessageType::Query)
-            .set_recursion_desired(true)
-            .add_query(hickory_proto::op::Query::query(
-                hickory_proto::rr::Name::from_ascii("ads.example.").unwrap(),
-                RecordType::A,
-            ));
-        let resp = resolver
-            .resolve(&req.to_vec().unwrap(), "127.0.0.1".parse().unwrap())
-            .await;
-        let resp = Message::from_bytes(&resp.unwrap()).unwrap();
-        assert_eq!(resp.response_code(), ResponseCode::NXDomain);
-        assert_eq!(resp.id(), 7);
+
+        let mx = ask(&r, "ads.test.", RecordType::MX).await;
+        assert_eq!(mx.response_code(), ResponseCode::NXDomain);
+    }
+
+    #[tokio::test]
+    async fn allowed_names_are_forwarded_then_cached() {
+        let (up, hits) = fake_upstream().await;
+        let r = resolver(up, BlockMode::NxDomain);
+
+        let first = ask(&r, "example.com.", RecordType::A).await;
+        assert_eq!(first_a(&first), Some(Ipv4Addr::new(10, 0, 0, 1)));
+        let second = ask(&r, "EXAMPLE.com.", RecordType::A).await;
+        assert_eq!(first_a(&second), Some(Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(second.id(), 7);
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "query kedua dijawab dari cache"
+        );
+        let c = r.stats.counters();
+        assert_eq!((c.total, c.allowed, c.cached), (2, 2, 1));
+        assert!(r.stats.recent(1, None, None)[0].cached);
+    }
+
+    #[tokio::test]
+    async fn exceptions_are_forwarded_and_counted() {
+        let (up, hits) = fake_upstream().await;
+        let r = resolver(up, BlockMode::NxDomain);
+
+        let m = ask(&r, "api.ok.tracker.test.", RecordType::A).await;
+        assert_eq!(m.response_code(), ResponseCode::NoError);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(r.stats.counters().exception, 1);
+        assert_eq!(r.stats.recent(1, None, None)[0].outcome, Outcome::Exception);
+    }
+
+    #[tokio::test]
+    async fn custom_rules_apply_immediately() {
+        let (up, _) = fake_upstream().await;
+        let r = resolver(up, BlockMode::NxDomain);
+
+        r.set_custom("Example.com", Some(Action::Block)).unwrap();
+        let m = ask(&r, "www.example.com.", RecordType::A).await;
+        assert_eq!(m.response_code(), ResponseCode::NXDomain);
+
+        r.set_custom("example.com", None).unwrap();
+        let m = ask(&r, "www.example.com.", RecordType::A).await;
+        assert_eq!(m.response_code(), ResponseCode::NoError);
+
+        // Pengecualian kustom menang atas blokir kustom di domain induk.
+        r.set_custom("ads.test", Some(Action::Block)).unwrap();
+        r.set_custom("cdn.ads.test", Some(Action::Allow)).unwrap();
+        let m = ask(&r, "x.ads.test.", RecordType::A).await;
+        assert_eq!(m.response_code(), ResponseCode::NXDomain);
+        let m = ask(&r, "img.cdn.ads.test.", RecordType::A).await;
+        assert_eq!(m.response_code(), ResponseCode::NoError);
+        assert!(r.set_custom("bukan domain", Some(Action::Block)).is_err());
+    }
+
+    #[tokio::test]
+    async fn garbage_is_counted_as_failed() {
+        let (up, _) = fake_upstream().await;
+        let r = resolver(up, BlockMode::NxDomain);
+        assert!(r.resolve(b"\x01\x02\x03", LOCAL).await.is_none());
+        assert_eq!(r.stats.counters().failed, 1);
+    }
+
+    #[tokio::test]
+    async fn silent_upstream_counts_as_failed() {
+        // Socket yang tidak pernah menjawab.
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let r = resolver(silent.local_addr().unwrap(), BlockMode::NxDomain);
+        assert!(r
+            .resolve(&query("example.com.", RecordType::A), LOCAL)
+            .await
+            .is_none());
+        let c = r.stats.counters();
+        assert_eq!((c.total, c.failed), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn tcp_clients_can_pipeline_queries() {
+        let (up, _) = fake_upstream().await;
+        let r = resolver(up, BlockMode::NxDomain);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(crate::stream::serve_tcp(listener, r.clone()));
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        for name in ["ads.test.", "tracker.test."] {
+            let q = query(name, RecordType::A);
+            stream
+                .write_all(&(q.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&q).await.unwrap();
+            let mut len = [0u8; 2];
+            stream.read_exact(&mut len).await.unwrap();
+            let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+            stream.read_exact(&mut buf).await.unwrap();
+            let reply = Message::from_bytes(&buf).unwrap();
+            assert_eq!(reply.response_code(), ResponseCode::NXDomain);
+        }
+        assert_eq!(r.stats.counters().blocked, 2);
+    }
+
+    #[tokio::test]
+    async fn udp_server_round_trip() {
+        let (up, _) = fake_upstream().await;
+        let r = resolver(up, BlockMode::NxDomain);
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(crate::udp::serve(server, r));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client
+            .send_to(&query("example.com.", RecordType::A), addr)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 512];
+        let (n, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let m = Message::from_bytes(&buf[..n]).unwrap();
+        assert_eq!(first_a(&m), Some(Ipv4Addr::new(10, 0, 0, 1)));
     }
 }

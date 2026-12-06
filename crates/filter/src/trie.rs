@@ -65,38 +65,44 @@ impl TrieMatcher {
         }
     }
 
-    /// Pencarian tanpa normalisasi ulang (dipakai internal/test).
-    fn lookup(&self, domain: &str) -> Verdict {
+    /// Pencarian tanpa normalisasi ulang. Mengembalikan putusan beserta
+    /// sufiks paling spesifik yang memicunya (sama dengan `HashSetMatcher`).
+    fn lookup<'a>(&self, domain: &'a str) -> (Verdict, Option<&'a str>) {
         let mut node = &self.root;
-        let mut blocked = false;
-        let mut allowed = false;
+        let mut blocked = None;
+        let mut allowed = None;
+        // Panjang sufiks yang sudah dilewati, dihitung dari kanan.
+        let mut consumed = 0;
         for label in domain.rsplit('.') {
             let Some(child) = node.children.get(label) else {
                 break;
             };
             node = child;
+            consumed += label.len() + usize::from(consumed > 0);
+            let suffix = &domain[domain.len() - consumed..];
             if node.allow {
-                allowed = true;
+                allowed = Some(suffix);
             }
             if node.block {
-                blocked = true;
+                blocked = Some(suffix);
             }
         }
-        if allowed {
-            Verdict::Exception
-        } else if blocked {
-            Verdict::Blocked
-        } else {
-            Verdict::Allowed
+        match (allowed, blocked) {
+            (Some(a), _) => (Verdict::Exception, Some(a)),
+            (None, Some(b)) => (Verdict::Blocked, Some(b)),
+            (None, None) => (Verdict::Allowed, None),
         }
     }
 }
 
 impl DomainMatcher for TrieMatcher {
-    fn check(&self, domain: &str) -> Verdict {
+    fn explain(&self, domain: &str) -> (Verdict, Option<String>) {
         match normalize(domain) {
-            Some(d) => self.lookup(&d),
-            None => Verdict::Allowed,
+            Some(d) => {
+                let (verdict, rule) = self.lookup(&d);
+                (verdict, rule.map(str::to_owned))
+            }
+            None => (Verdict::Allowed, None),
         }
     }
 
@@ -188,9 +194,30 @@ mod tests {
             "a.example.net",
             "tracker.io",
             "nope.dev",
+            "x.api.example.net",
+            "Deep.X.Ads.Example.COM.",
         ] {
-            assert_eq!(a.check(d), b.check(d), "{d}");
+            assert_eq!(a.explain(d), b.explain(d), "{d}");
         }
+    }
+
+    #[test]
+    fn explain_reports_most_specific_rule() {
+        let m = TrieMatcher::from_rules(parse_list(
+            "||example.com^
+||ads.example.com^
+",
+        ));
+        assert_eq!(
+            m.explain("x.ads.example.com"),
+            (Verdict::Blocked, Some("ads.example.com".into()))
+        );
+        assert_eq!(
+            m.explain("www.example.com"),
+            (Verdict::Blocked, Some("example.com".into()))
+        );
+        assert_eq!(m.explain("example.org"), (Verdict::Allowed, None));
+        assert_eq!(m.explain("bukan domain"), (Verdict::Allowed, None));
     }
 
     #[test]
